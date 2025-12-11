@@ -1,0 +1,24 @@
+
+Benchmarks complete for yolov11_nano1216.pt on coco8.yaml at imgsz=1216 (99.75s)
+Benchmarks legend:  - ✅ Success  - ❎ Export passed but validation failed  - ❌️ Export failed
++----------------------------------------------------------------------------------------------------------+
+|      Format                  Status❔   Size (MB)   metrics/mAP50-95(B)   Inference time (ms/im)   FPS   |
++==========================================================================================================+
+| 1    PyTorch                 ✅         5.3         0.0                   139.89                   7.15  |
+| 2    TorchScript             ✅         10.6        0.0                   179.42                   5.57  |
+| 3    ONNX                    ✅         10.5        0.0                   118.06                   8.47  |
+| 4    OpenVINO                ✅         10.5        0.0                   459.25                   2.18  |
+| 5    TensorRT                ❌         0.0         -                     -                        -     |
+| 6    CoreML                  ❌         0.0         -                     -                        -     |
+| 7    TensorFlow SavedModel   ❌         0.0         -                     -                        -     |
+| 8    TensorFlow GraphDef     ❌         0.0         -                     -                        -     |
+| 9    TensorFlow Lite         ❌         0.0         -                     -                        -     |
+| 10   TensorFlow Edge TPU     ❌         0.0         -                     -                        -     |
+| 11   TensorFlow.js           ❌         0.0         -                     -                        -     |
+| 12   PaddlePaddle            ❌         0.0         -                     -                        -     |
+| 13   MNN                     ❌         0.0         -                     -                        -     |
+| 14   NCNN                    ✅         10.3        0.0                   84.93                    11.77 |
+| 15   IMX                     ❌         0.0         -                     -                        -     |
+| 16   RKNN                    ❌         0.0         -                     -                        -     |
+| 17   ExecuTorch              ❌         0.0         -                     -                        -     |
++----------------------------------------------------------------------------------------------------------+

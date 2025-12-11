@@ -1,0 +1,20 @@
+description: Ultralytics YOLO11n model trained on dataset.yaml
+author: Ultralytics
+date: '2025-11-27T18:03:53.423249'
+version: 8.3.228
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+batch: 1
+imgsz:
+- 1216
+- 1216
+names:
+  0: blue_cone
+  1: yellow_cone
+  2: orange_cone
+args:
+  batch: 1
+  half: false
+channels: 3

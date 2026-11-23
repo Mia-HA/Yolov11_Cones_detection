@@ -1,0 +1,14 @@
+# Python deps not available through rosdep (ROS 2 Humble / Python 3.10).
+# Install torch first (CPU wheels are enough inside Docker on a Mac):
+#   pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   pip3 install -r requirements.txt
+#
+# numpy/opencv stay below 2.x/4.12 because ROS 2 Humble's message typesupport
+# (e.g. CameraInfo arrays) is compiled against numpy 1.x.
+numpy>=1.23,<2
+opencv-python>=4.8,<4.12
+ultralytics>=8.3.0
+# torch needs setuptools>=77, colcon (Humble) needs <80, and setuptools>=71
+# needs a newer `packaging` than Ubuntu 22.04 ships, or colcon build fails.
+setuptools>=77,<80
+packaging>=24.2

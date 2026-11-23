@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>camera_cone_perception</name>
+  <version>0.1.0</version>
+  <description>
+    YOLOv11 (ultralytics) cone detection on the ZED left rectified image.
+    Publishes eufs_msgs/BoundingBoxes and an annotated debug image.
+  </description>
+  <maintainer email="noreply@example.com">TLSeRacing Perception</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>ament_python</buildtool_depend>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>rcl_interfaces</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>eufs_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <!-- ultralytics / torch / opencv-python are installed with pip:
+       pip3 install -r camera_cone_perception/requirements.txt -->
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

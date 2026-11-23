@@ -1,0 +1,31 @@
+cone_detector:
+  ros__parameters:
+    # Empty -> yolov11_nano.pt from the repository root (installed into
+    # share/camera_cone_perception/weights at build time).
+    weights_path: ""
+
+    image_topic: /zed/left/image_rect_color
+    camera_info_topic: /zed/left/camera_info
+    detections_topic: /camera/cones_2d
+    debug_image_topic: /camera/cones_debug_image
+
+    # Inference is throttled to this rate (clamped to 10-15 Hz). Only the newest
+    # frame is processed; older unprocessed frames are dropped.
+    inference_rate_hz: 12.0
+    max_frame_age_s: 0.5
+    # qos_profile_sensor_data history depth for the image subscription
+    # (stock profile = 5). 1 -> DDS keeps only the newest frame.
+    image_queue_depth: 1
+
+    confidence_threshold: 0.5
+    iou_threshold: 0.45
+    max_detections: 100
+    # 0 -> the size the model was trained with (1216 for yolov11_nano.pt).
+    # On CPU (e.g. Docker on a Mac) 640 is much faster.
+    imgsz: 0
+    device: ""        # "" auto | cpu | cuda:0 | mps
+    half: false       # FP16, CUDA only
+    cpu_threads: 0    # torch CPU threads, 0 = default. On CPU leave 1 core for ROS
+
+    publish_debug_image: true
+    debug_image_always: false   # false: only draw when someone subscribes

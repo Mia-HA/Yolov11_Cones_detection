@@ -1,0 +1,7 @@
+# Only send what the image needs (the repo has large exports/videos).
+*
+!camera_cone_perception
+!yolov11_nano.pt
+!docker/entrypoint.sh
+**/__pycache__
+**/*.pyc

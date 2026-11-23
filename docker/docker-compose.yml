@@ -1,0 +1,57 @@
+# Run from the repository root:
+#
+#   docker compose -f docker/docker-compose.yml build
+#
+#   # Real camera / rosbag on the same ROS network:
+#   docker compose -f docker/docker-compose.yml up detector
+#
+#   # Self-test with a video or an image folder (fake ZED publisher, 30 Hz):
+#   TEST_DATA=~/TLSeRacing/fsoco-dataset-yolo/test/images \
+#     docker compose -f docker/docker-compose.yml --profile test up test
+#
+#   # Debug viewer (macOS: XQuartz must be running, see README):
+#   docker compose -f docker/docker-compose.yml --profile gui up rqt
+#
+# All services share the compose network, so DDS discovery works between them.
+
+x-common: &common
+  image: camera_cone_perception:humble
+  environment:
+    - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+  volumes:
+    # live-edit the package (colcon --symlink-install inside the image)
+    - ../camera_cone_perception:/ros2_ws/src/Yolov11_Cones_detection/camera_cone_perception
+  stop_signal: SIGINT
+
+services:
+  detector:
+    <<: *common
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: >
+      ros2 launch camera_cone_perception cone_detector.launch.py
+      imgsz:=${IMGSZ:-640} device:=${DEVICE:-cpu}
+      inference_rate_hz:=${RATE:-12.0} cpu_threads:=${CPU_THREADS:-0}
+
+  test:
+    <<: *common
+    profiles: ["test"]
+    volumes:
+      - ../camera_cone_perception:/ros2_ws/src/Yolov11_Cones_detection/camera_cone_perception
+      - ${TEST_DATA:-../runs/detect/predict}:/data:ro
+    command: >
+      ros2 launch camera_cone_perception cone_detector.launch.py
+      imgsz:=${IMGSZ:-640} device:=${DEVICE:-cpu}
+      inference_rate_hz:=${RATE:-12.0} cpu_threads:=${CPU_THREADS:-0}
+      test_source:=/data/${TEST_FILE:-} test_rate_hz:=${TEST_RATE:-30.0}
+
+  rqt:
+    <<: *common
+    profiles: ["gui"]
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - DISPLAY=${DISPLAY_OVERRIDE:-host.docker.internal:0}
+      - QT_X11_NO_MITSHM=1
+      - LIBGL_ALWAYS_INDIRECT=1
+    command: ros2 run rqt_image_view rqt_image_view /camera/cones_debug_image

@@ -12,22 +12,33 @@ Pipeline
 * The image callback only stores the message in a single-slot buffer
   (LatestFrameBuffer). A newer frame overwrites an unprocessed older one, which
   is counted as dropped. Nothing ever queues up behind inference.
-* A timer running at ``inference_rate_hz`` (clamped to 10-15 Hz) takes the newest
-  frame and runs YOLO on it. The timer and the subscriptions are in separate
-  callback groups of a MultiThreadedExecutor, so frames keep arriving (and
-  old ones keep being discarded) while the network is busy.
+* YOLO runs in the MAIN thread (``ConeDetectorNode.run``) while rclpy spins in a
+  background thread. This matters: PyTorch's CPU inference is ~1.5x slower and
+  uses only ~half of its intra-op threads when ``predict()`` is called from a
+  non-main Python thread (measured), which is where a ROS executor callback or
+  a worker thread would run it.
+  The loop starts the next inference as soon as
+  (a) at least 1/``inference_rate_hz`` (clamped to 10-15 Hz) has passed since the
+  previous one started and (b) a frame is available, then takes the NEWEST frame.
+  Unlike a fixed-phase timer this never waits for a tick after the deadline, so
+  there is no extra latency and no lost cycle when inference is close to the
+  period. The ROS executor stays free to receive (and discard) frames meanwhile.
 * Class labels come from ``model.names``, never from hard-coded indices.
 """
 
+import os
+import threading
 import time
+import traceback
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import rclpy
 from eufs_msgs.msg import BoundingBox, BoundingBoxes
 from rcl_interfaces.msg import ParameterDescriptor
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
-from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image
@@ -75,6 +86,18 @@ def fp16_predict_kwargs() -> dict:
     return {'half': True}
 
 
+def auto_cpu_threads(cpu_count: Optional[int] = None) -> int:
+    """Default torch CPU threads: half of the cores, at most 4.
+
+    ultralytics would use cpu_count-1 (max 8). On a 4-core machine that starved
+    the DDS/rclpy threads that receive the camera frames (measured: only ~8 of 30
+    frames/s arrived and the output rate became erratic, 7-11 Hz), while 2 threads
+    gave a steady rate and lower latency. The camera driver and DDS need cores too.
+    """
+    n = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
+    return max(1, min(4, n // 2))
+
+
 def clamp_rate(rate_hz: float) -> float:
     return float(min(MAX_RATE_HZ, max(MIN_RATE_HZ, rate_hz)))
 
@@ -98,38 +121,42 @@ class ConeDetectorNode(Node):
             + ', '.join(f'{k}={v}' for k, v in sorted(self.class_names.items())))
 
         self.device = p['device'] or self._auto_device()
-        if int(p['cpu_threads']) > 0:
-            import torch
-            torch.set_num_threads(int(p['cpu_threads']))
         self.half = bool(p['half']) and self.device.startswith('cuda')
         trained_imgsz = self.model.overrides.get('imgsz', 640)
-        self.imgsz = int(p['imgsz']) if int(p['imgsz']) > 0 else int(
-            trained_imgsz if isinstance(trained_imgsz, int) else max(trained_imgsz))
+        if Path(str(weights)).suffix.lower() != '.pt':
+            # Exported models (.onnx, ncnn, ...) have a static input shape (int or
+            # [h, w]) fixed at export time: use it as is.
+            self.imgsz = trained_imgsz
+            if int(p['imgsz']) > 0:
+                self.get_logger().warn(
+                    f"imgsz={p['imgsz']} ignored: exported model has fixed input {trained_imgsz}")
+        elif int(p['imgsz']) > 0:
+            self.imgsz = int(p['imgsz'])
+        else:
+            self.imgsz = int(trained_imgsz if isinstance(trained_imgsz, int) else max(trained_imgsz))
         self.conf = float(p['confidence_threshold'])
         self.iou = float(p['iou_threshold'])
         self.max_det = int(p['max_detections'])
         self.max_frame_age_s = float(p['max_frame_age_s'])
         self.publish_debug = bool(p['publish_debug_image'])
         self.debug_always = bool(p['debug_image_always'])
+        self.debug_scale = float(min(1.0, max(0.25, p['debug_image_scale'])))
         self.get_logger().info(
             f'Inference: device={self.device} imgsz={self.imgsz} half={self.half} '
             f'conf={self.conf} iou={self.iou}')
         self._warmup()
+        self._apply_cpu_threads(int(p['cpu_threads']))
 
         # -------------------------------------------------------------- ROS I/O
         self.frames = LatestFrameBuffer()
         self.camera_info: Optional[CameraInfo] = None
         self._size_mismatch_warned = False
 
-        io_group = MutuallyExclusiveCallbackGroup()
-        infer_group = MutuallyExclusiveCallbackGroup()
-
         self.create_subscription(
-            Image, p['image_topic'], self._on_image, sensor_qos(p['image_queue_depth']),
-            callback_group=io_group)
+            Image, p['image_topic'], self._on_image, sensor_qos(p['image_queue_depth']))
         self.create_subscription(
             CameraInfo, p['camera_info_topic'], self._on_camera_info,
-            qos_profile_sensor_data, callback_group=io_group)
+            qos_profile_sensor_data)
 
         self.boxes_pub = self.create_publisher(BoundingBoxes, p['detections_topic'], 10)
         self.debug_pub = self.create_publisher(Image, p['debug_image_topic'], 1)
@@ -140,16 +167,17 @@ class ConeDetectorNode(Node):
             self.get_logger().warn(
                 f'inference_rate_hz={requested} outside [{MIN_RATE_HZ}, {MAX_RATE_HZ}] Hz, '
                 f'clamped to {self.rate_hz}')
-        self.timer = self.create_timer(
-            1.0 / self.rate_hz, self._on_timer, callback_group=infer_group)
 
         # ---------------------------------------------------------------- stats
-        self._ema_infer_ms = None
+        self._ema_ms = {'convert': None, 'infer': None, 'publish': None}
         self._ema_period_s = None
         self._last_infer_wall = None
         self._started = time.monotonic()
         self._camera_info_warned = False
-        self.create_timer(5.0, self._log_stats, callback_group=io_group)
+        self.create_timer(5.0, self._log_stats)
+
+        # --------------------------------------------------------------- worker
+        self._stop = threading.Event()
 
         self.get_logger().info(
             f"Listening on {p['image_topic']} + {p['camera_info_topic']}, "
@@ -173,9 +201,11 @@ class ConeDetectorNode(Node):
             'half': (False, 'FP16 inference (CUDA only)'),
             'image_queue_depth': (1, 'History depth of qos_profile_sensor_data for images '
                                      '(stock profile: 5). 1 = middleware keeps only the newest frame'),
-            'cpu_threads': (0, 'torch CPU threads, 0 = torch default. Leave a core for ROS callbacks'),
+            'cpu_threads': (0, 'torch CPU threads (CPU inference only). 0 = auto: half of the cores, max 4'),
             'max_frame_age_s': (0.5, 'Drop frames older than this when inference picks them up. <=0 disables'),
             'publish_debug_image': (True, 'Publish the annotated debug image'),
+            'debug_image_scale': (1.0, 'Scale of the debug image (0.25-1.0). 0.5 sends 4x fewer bytes, '
+                                       'useful over rqt/X11 and on slow CPUs'),
             'debug_image_always': (False, 'Draw/publish debug image even without subscribers'),
         }
         values = {}
@@ -196,9 +226,28 @@ class ConeDetectorNode(Node):
             pass
         return 'cpu'
 
+    def _apply_cpu_threads(self, requested: int):
+        """Set torch's CPU thread count.
+
+        Must run AFTER the first predict(): ultralytics resets the count to
+        cpu_count-1 (max 8) while it sets up the predictor on the first call.
+        """
+        if not self.device.startswith('cpu'):
+            return
+        import torch
+        torch.set_num_threads(requested if requested > 0 else auto_cpu_threads())
+        self.get_logger().info(f'torch CPU threads: {torch.get_num_threads()}')
+
     def _warmup(self):
         t0 = time.monotonic()
-        dummy = np.zeros((self.imgsz, self.imgsz, 3), dtype=np.uint8)
+        # 16:9 like the ZED image: ultralytics uses rectangular inference for
+        # .pt models, so warm up the same tensor shape the real frames will use.
+        if isinstance(self.imgsz, (list, tuple)):
+            h, w = int(self.imgsz[0]), int(self.imgsz[1])
+        else:
+            w = int(self.imgsz)
+            h = w * 9 // 16
+        dummy = np.zeros((h, w, 3), dtype=np.uint8)
         self._predict(dummy)
         self.get_logger().info(f'Warm-up inference took {(time.monotonic() - t0) * 1e3:.0f} ms')
 
@@ -209,12 +258,31 @@ class ConeDetectorNode(Node):
     def _on_camera_info(self, msg: CameraInfo):
         self.camera_info = msg
 
-    def _on_timer(self):
-        frame = self.frames.take(self.max_frame_age_s)
-        if frame is None:
-            return
-        msg: Image = frame.msg
+    # ---------------------------------------------------------- inference loop
+    def run(self):
+        """Blocking inference loop. Call from the main thread (see module docstring)."""
+        period = 1.0 / self.rate_hz
+        next_start = time.monotonic()
+        while not self._stop.is_set() and self.context.ok():
+            delay = next_start - time.monotonic()
+            if delay > 0 and self._stop.wait(delay):
+                break
+            frame = self.frames.wait_take(0.25, self.max_frame_age_s)
+            if frame is None:
+                continue
+            start = time.monotonic()
+            next_start = start + period
+            try:
+                self._process(frame.msg)
+            except Exception:
+                if self._stop.is_set() or not self.context.ok():
+                    break  # shutting down: publishing on a dead context is expected to fail
+                self.get_logger().error(
+                    'Frame skipped, processing failed:\n' + traceback.format_exc(),
+                    throttle_duration_sec=5.0)
 
+    def _process(self, msg: Image):
+        t0 = time.monotonic()
         try:
             bgr = imgmsg_to_bgr(msg)
         except ValueError as exc:
@@ -222,23 +290,26 @@ class ConeDetectorNode(Node):
             return
         self._check_camera_info(msg)
 
-        t0 = time.monotonic()
+        t1 = time.monotonic()
         detections = self._predict(bgr)
-        infer_ms = (time.monotonic() - t0) * 1e3
-        self._update_stats(infer_ms)
+        t2 = time.monotonic()
+        self._update_stats((t1 - t0) * 1e3, (t2 - t1) * 1e3)
 
-        try:
-            self.boxes_pub.publish(self._to_bounding_boxes(msg, detections))
-            if self.publish_debug and (
-                    self.debug_always or self.debug_pub.get_subscription_count() > 0):
-                status = (f'{len(detections)} cones | {infer_ms:.0f} ms | '
-                          f'{self._loop_hz():.1f} Hz | dropped {self.frames.dropped}')
-                debug = draw_detections(bgr, detections, status)
-                self.debug_pub.publish(bgr_to_imgmsg(debug, msg.header))
-        except Exception:
-            # Ctrl-C can invalidate the context while inference is running.
-            if self.context.ok():
-                raise
+        self.boxes_pub.publish(self._to_bounding_boxes(msg, detections))
+        if self.publish_debug and (
+                self.debug_always or self.debug_pub.get_subscription_count() > 0):
+            status = (f'{len(detections)} cones | {self._ema_ms["infer"]:.0f} ms | '
+                      f'{self._loop_hz():.1f} Hz | dropped {self.frames.dropped}')
+            debug = self._draw_debug(bgr, detections, status)
+            self.debug_pub.publish(bgr_to_imgmsg(debug, msg.header))
+        self._ema('publish', (time.monotonic() - t2) * 1e3)
+
+    def _draw_debug(self, bgr: np.ndarray, detections: List[Detection], status: str) -> np.ndarray:
+        k = self.debug_scale
+        if k < 1.0:  # shrink first: drawing and publishing then touch k^2 fewer pixels
+            bgr = cv2.resize(bgr, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+            detections = [(x1 * k, y1 * k, x2 * k, y2 * k, c, n) for x1, y1, x2, y2, c, n in detections]
+        return draw_detections(bgr, detections, status)
 
     # -------------------------------------------------------------- inference
     def _predict(self, bgr: np.ndarray) -> List[Detection]:
@@ -288,15 +359,18 @@ class ConeDetectorNode(Node):
                 f'{image.width}x{image.height}')
             self._size_mismatch_warned = True
 
-    def _update_stats(self, infer_ms: float):
+    def _ema(self, key: str, value_ms: float, alpha: float = 0.2):
+        prev = self._ema_ms[key]
+        self._ema_ms[key] = value_ms if prev is None else (1 - alpha) * prev + alpha * value_ms
+
+    def _update_stats(self, convert_ms: float, infer_ms: float):
         now = time.monotonic()
-        a = 0.2
-        self._ema_infer_ms = infer_ms if self._ema_infer_ms is None else (
-            (1 - a) * self._ema_infer_ms + a * infer_ms)
+        self._ema('convert', convert_ms)
+        self._ema('infer', infer_ms)
         if self._last_infer_wall is not None:
             period = now - self._last_infer_wall
             self._ema_period_s = period if self._ema_period_s is None else (
-                (1 - a) * self._ema_period_s + a * period)
+                0.8 * self._ema_period_s + 0.2 * period)
         self._last_infer_wall = now
 
     def _loop_hz(self) -> float:
@@ -307,33 +381,68 @@ class ConeDetectorNode(Node):
         if f.received == 0:
             self.get_logger().info('Waiting for images...')
             return
+        e = {k: (v or 0.0) for k, v in self._ema_ms.items()}
         msg = (f'rx={f.received} processed={f.taken} dropped={f.dropped} '
                f'(overwritten={f.dropped_overwritten}, stale={f.dropped_stale}) '
-               f'infer={self._ema_infer_ms or 0:.0f} ms rate={self._loop_hz():.1f} Hz')
+               f'convert={e["convert"]:.1f} infer={e["infer"]:.0f} publish={e["publish"]:.1f} ms '
+               f'rate={self._loop_hz():.1f} Hz')
         self.get_logger().info(msg)
-        if self._ema_infer_ms and self._ema_infer_ms > 1e3 / self.rate_hz:
+        if e['infer'] > 1e3 / self.rate_hz:
             self.get_logger().warn(
-                f'Inference ({self._ema_infer_ms:.0f} ms) is slower than the '
+                f'Inference ({e["infer"]:.0f} ms) is slower than the '
                 f'{self.rate_hz:.0f} Hz budget; lower imgsz or use a GPU',
                 throttle_duration_sec=30.0)
+
+    def stop(self):
+        """Make :meth:`run` return."""
+        self._stop.set()
+        self.frames.close()
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = None
-    executor = MultiThreadedExecutor(num_threads=3)
+    executor = None
+    spin_thread = None
     try:
         node = ConeDetectorNode()
+        executor = SingleThreadedExecutor()
         executor.add_node(node)
-        executor.spin()
+
+        def spin():
+            try:
+                executor.spin()
+            except (ExternalShutdownException, KeyboardInterrupt):
+                pass
+            finally:
+                node.stop()  # context shut down (Ctrl-C / launch) -> end the main loop
+
+        spin_thread = threading.Thread(target=spin, name='rclpy_spin', daemon=True)
+        spin_thread.start()
+        node.run()  # YOLO inference in the main thread
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        executor.shutdown()  # stop callbacks before destroying the node
+        # A second SIGINT (terminal Ctrl-C + the one `ros2 launch` forwards) can
+        # arrive while cleaning up: ignore it instead of printing a traceback.
+        def quietly(fn, *a):
+            try:
+                fn(*a)
+            except (KeyboardInterrupt, ExternalShutdownException):
+                pass
+            except Exception:
+                pass
+
         if node is not None:
-            node.destroy_node()
+            quietly(node.stop)
+        if executor is not None:
+            quietly(executor.shutdown)
+        if spin_thread is not None:
+            quietly(spin_thread.join, 3.0)
+        if node is not None:
+            quietly(node.destroy_node)
         if rclpy.ok():
-            rclpy.shutdown()
+            quietly(rclpy.shutdown)
 
 
 if __name__ == '__main__':

@@ -37,6 +37,7 @@ setup(
         'console_scripts': [
             'cone_detector = camera_cone_perception.cone_detector_node:main',
             'image_source_publisher = camera_cone_perception.image_source_publisher:main',
+            'benchmark_model = camera_cone_perception.benchmark_model:main',
         ],
     },
 )

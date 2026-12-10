@@ -25,7 +25,8 @@ cone_detector:
     imgsz: 0
     device: ""        # "" auto | cpu | cuda:0 | mps
     half: false       # FP16, CUDA only
-    cpu_threads: 0    # torch CPU threads, 0 = default. On CPU leave 1 core for ROS
+    cpu_threads: 0    # torch CPU threads (CPU only). 0 = auto: half of the cores, max 4
 
     publish_debug_image: true
+    debug_image_scale: 1.0      # 0.5 -> 4x fewer bytes (rqt over X11 on a Mac, slow CPUs)
     debug_image_always: false   # false: only draw when someone subscribes

@@ -77,6 +77,10 @@ class ImageSourcePublisher(Node):
         self.declare_parameter('width', 1280)   # 0 keeps the source size
         self.declare_parameter('frame_id', 'zed_left_camera_optical_frame')
         self.declare_parameter('hfov_deg', 90.0)
+        # >0: decode/resize/convert the first N frames once and replay them from
+        # RAM. Keeps the fake camera's CPU load low (like a real driver on
+        # another machine) so detector timings are not distorted. ~3.7 MB/frame.
+        self.declare_parameter('preload_frames', 0)
         self.declare_parameter('image_topic', '/zed/left/image_rect_color')
         self.declare_parameter('camera_info_topic', '/zed/left/camera_info')
 
@@ -94,6 +98,9 @@ class ImageSourcePublisher(Node):
         self.image_pub = self.create_publisher(Image, gp('image_topic'), qos_profile_sensor_data)
         self.info_pub = self.create_publisher(CameraInfo, gp('camera_info_topic'), qos_profile_sensor_data)
         self.frames = self._frame_iter()
+        self.cache: Optional[List[Image]] = None
+        if int(gp('preload_frames')) > 0:
+            self.cache = self._preload(int(gp('preload_frames')))
         self.camera_info: Optional[CameraInfo] = None
         self.count = 0
         self.create_timer(1.0 / float(gp('rate_hz')), self._tick)
@@ -125,19 +132,35 @@ class ImageSourcePublisher(Node):
         h = int(round(img.shape[0] * self.width / img.shape[1]))
         return cv2.resize(img, (self.width, h), interpolation=cv2.INTER_AREA)
 
-    def _tick(self):
-        img = next(self.frames, None)
-        if img is None:
-            self.get_logger().info(f'Source finished after {self.count} frames')
-            raise SystemExit
-        img = self._resize(img)
-        stamp = self.get_clock().now().to_msg()
-
-        msg = bgr_to_imgmsg(img, encoding=self.encoding)
-        msg.header.stamp = stamp
+    def _build_msg(self, img: np.ndarray) -> Image:
+        msg = bgr_to_imgmsg(self._resize(img), encoding=self.encoding)
         msg.header.frame_id = self.frame_id
+        return msg
 
-        h, w = img.shape[:2]
+    def _preload(self, n: int) -> List[Image]:
+        msgs = []
+        for img in self.frames:
+            msgs.append(self._build_msg(img))
+            if len(msgs) >= n:
+                break
+        if not msgs:
+            raise FileNotFoundError(f'No frames could be read from {self.source}')
+        self.get_logger().info(f'Preloaded {len(msgs)} frames into RAM, replaying in a loop')
+        return msgs
+
+    def _tick(self):
+        stamp = self.get_clock().now().to_msg()
+        if self.cache is not None:
+            msg = self.cache[self.count % len(self.cache)]
+        else:
+            img = next(self.frames, None)
+            if img is None:
+                self.get_logger().info(f'Source finished after {self.count} frames')
+                raise SystemExit
+            msg = self._build_msg(img)
+        msg.header.stamp = stamp
+
+        h, w = msg.height, msg.width
         if self.camera_info is None or (self.camera_info.width, self.camera_info.height) != (w, h):
             self.camera_info = make_camera_info(w, h, self.hfov, self.frame_id)
         self.camera_info.header.stamp = stamp
@@ -156,10 +179,12 @@ def main(args=None):
     except (KeyboardInterrupt, ExternalShutdownException, SystemExit):
         pass
     finally:
-        if node is not None:
-            node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        for fn in ((node.destroy_node,) if node is not None else ()) + (
+                (rclpy.shutdown,) if rclpy.ok() else ()):
+            try:  # a second SIGINT during cleanup must not print a traceback
+                fn()
+            except (KeyboardInterrupt, ExternalShutdownException):
+                pass
 
 
 if __name__ == '__main__':

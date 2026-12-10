@@ -9,6 +9,8 @@
 #   TEST_DATA=~/TLSeRacing/fsoco-dataset-yolo/test/images \
 #     docker compose -f docker/docker-compose.yml --profile test up test
 #
+#   # Low-CPU fake camera (replays 60 frames from RAM): add TEST_PRELOAD=60
+#
 #   # Debug viewer (macOS: XQuartz must be running, see README):
 #   docker compose -f docker/docker-compose.yml --profile gui up rqt
 #
@@ -44,7 +46,7 @@ services:
       ros2 launch camera_cone_perception cone_detector.launch.py
       imgsz:=${IMGSZ:-640} device:=${DEVICE:-cpu}
       inference_rate_hz:=${RATE:-12.0} cpu_threads:=${CPU_THREADS:-0}
-      test_source:=/data/${TEST_FILE:-} test_rate_hz:=${TEST_RATE:-30.0}
+      test_source:=/data/${TEST_FILE:-} test_rate_hz:=${TEST_RATE:-30.0} test_preload:=${TEST_PRELOAD:-0}
 
   rqt:
     <<: *common

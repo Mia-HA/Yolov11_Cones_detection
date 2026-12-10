@@ -37,6 +37,9 @@ def generate_launch_description():
         DeclareLaunchArgument('test_source', default_value='',
                               description='Video/image/folder to publish as a fake ZED feed'),
         DeclareLaunchArgument('test_rate_hz', default_value='30.0'),
+        DeclareLaunchArgument('test_preload', default_value='0',
+                              description='>0: replay this many pre-decoded frames from RAM '
+                                          '(low-CPU fake camera, ~3.7 MB per frame)'),
         DeclareLaunchArgument('test_width', default_value='1280',
                               description='Resize fake camera frames to this width (0 = keep)'),
     ]
@@ -68,7 +71,8 @@ def generate_launch_description():
         name='image_source_publisher',
         output='screen',
         parameters=[{'source': lc('test_source'), 'rate_hz': lc('test_rate_hz'),
-                     'width': lc('test_width')}],
+                     'width': lc('test_width'),
+                     'preload_frames': lc('test_preload')}],
         condition=IfCondition(PythonExpression(["'", lc('test_source'), "' != ''"])),
     )
 
